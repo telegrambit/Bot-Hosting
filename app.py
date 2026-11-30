@@ -11,6 +11,7 @@ import shutil
 import threading
 import time
 import zipfile
+import codecs
 import psutil
 
 app = Flask(__name__)
@@ -22,6 +23,7 @@ BOTS_DIR = 'bots'
 CPU_HISTORY = {}
 CRASH_COUNT = {}
 NET_STATS = {}
+BOT_PROCS = {}
 
 os.makedirs(BOTS_DIR, exist_ok=True)
 
@@ -247,12 +249,16 @@ def run_bot(server_id, main_file='main.py', requirements_file='requirements.txt'
         
         proc = subprocess.Popen(
             [python_exe, main_path_abs],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             cwd=server_dir,
             text=True, encoding='utf-8', errors='replace',
             bufsize=1, env=env, universal_newlines=True,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
         )
+        
+        proc.at_line_start = True
+        BOT_PROCS[server_id] = proc
         
         log(f"[{ts()}] Server marked as running")
         log(f"[{ts()}] PID: {proc.pid}")
@@ -286,15 +292,22 @@ def run_bot(server_id, main_file='main.py', requirements_file='requirements.txt'
         threading.Thread(target=rate_monitor, daemon=True).start()
         
         def stream_output():
+            # read chunks, so input() prompts without a newline also show up
+            decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
             try:
-                with open(log_file, 'a', encoding='utf-8') as f:
-                    for line in iter(proc.stdout.readline, ''):
-                        if line:
-                            line = line.rstrip('\n\r')
-                            if line:
-                                f.write(f"[{datetime.now().strftime('%I:%M:%S %p')}] {line}\n")
-                                f.flush()
-            except: pass
+                while True:
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    if not chunk: break
+                    text = decoder.decode(chunk).replace('\r', '')
+                    with open(log_file, 'a', encoding='utf-8') as f:
+                        for part in text.splitlines(True):
+                            if proc.at_line_start:
+                                if part == '\n': continue
+                                f.write(f"[{datetime.now().strftime('%I:%M:%S %p')}] ")
+                            f.write(part)
+                            proc.at_line_start = part.endswith('\n')
+            except Exception as e:
+                log(f"Output error: {e}")
         
         threading.Thread(target=stream_output, daemon=True).start()
         
@@ -754,6 +767,27 @@ def api_command():
             f.write(f"[{datetime.now().strftime('%I:%M:%S %p')}] $ {cmd}\n{output}\n")
         return jsonify({'status': 'success', 'output': output})
     except: return jsonify({'status': 'error', 'msg': 'Timeout'})
+
+@app.route('/api/input/<server_id>', methods=['POST'])
+def api_input(server_id):
+    # sends text only to the running bot's input(), never to a shell
+    role = session.get('role')
+    if not (role == 'admin' or (role == 'user' and session.get('current_server_id') == server_id)):
+        return jsonify({'status': 'error', 'msg': 'Please login first!'}), 403
+    text = str((request.get_json(silent=True) or {}).get('text', ''))
+    text = text.replace('\r', '').replace('\n', '')[:1000]
+    proc = BOT_PROCS.get(server_id)
+    if not proc or proc.poll() is not None:
+        return jsonify({'status': 'error', 'msg': 'Bot is not running!'})
+    try:
+        proc.stdin.write(text + '\n')
+        proc.stdin.flush()
+    except (OSError, ValueError):
+        return jsonify({'status': 'error', 'msg': 'Could not send input'})
+    with open(os.path.join(get_server_dir(server_id), 'output.log'), 'a', encoding='utf-8') as f:
+        f.write(text + '\n')
+    proc.at_line_start = True
+    return jsonify({'status': 'success'})
 
 @app.route('/api/stats/<server_id>')
 def api_stats(server_id):
